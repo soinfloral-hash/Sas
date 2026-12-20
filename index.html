@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebXR Arm Locomotion Demo</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #101820; font: 14px system-ui, sans-serif; }
+    #info {
+      position: fixed; z-index: 2; left: 16px; top: 16px; max-width: 340px;
+      color: #eef4f7; background: rgba(10,18,24,.78); padding: 12px 14px;
+      border: 1px solid rgba(220,235,245,.18); border-radius: 10px; line-height: 1.45;
+    }
+    #info strong { color: #fff; }
+    #info button { margin-top: 8px; padding: 8px 12px; border: 0; border-radius: 7px; cursor: pointer; }
+    #hint { color: #bdcbd3; font-size: 12px; margin-top: 6px; }
+    #micStatus { color: #bdcbd3; font-size: 12px; margin-top: 6px; }
+    #micButton { margin-left: 6px; }
+    canvas { display: block; touch-action: none; }
+    #mobileControls {
+      position: fixed; z-index: 3; left: 18px; bottom: 22px;
+      width: 142px; height: 142px; display: none; touch-action: none;
+      user-select: none; -webkit-user-select: none;
+    }
+    #joyBase {
+      position: absolute; inset: 0; border-radius: 50%;
+      background: rgba(15, 24, 31, .38);
+      border: 2px solid rgba(235, 245, 250, .55);
+      box-shadow: inset 0 0 20px rgba(0,0,0,.2);
+    }
+    #joyKnob {
+      position: absolute; width: 58px; height: 58px; left: 42px; top: 42px;
+      border-radius: 50%; background: rgba(235, 245, 250, .82);
+      border: 2px solid rgba(25, 40, 50, .5); pointer-events: none;
+    }
+    #mobileLabel {
+      position: absolute; left: 0; right: 0; bottom: -21px; text-align: center;
+      color: white; font-size: 11px; text-shadow: 0 1px 3px #000;
+    }
+    @media (pointer: coarse), (max-width: 700px) {
+      #mobileControls { display: block; }
+      #info { max-width: 245px; font-size: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="info">
+    <strong>WebXR arm-locomotion prototype</strong><br>
+    Enter VR, then plant your hands on the floor and push or pull yourself along. Let go mid-push to launch.
+    <div id="hint">Desktop: WASD to move, Space to jump. Use an HTTPS page or localhost for WebXR.</div>
+    <button id="vrButton">Enter VR</button>
+    <button id="micButton" type="button">Enable mic</button>
+    <div id="micStatus" aria-live="polite">Microphone off</div>
+  </div>
+  <div id="mobileControls" aria-label="Movement joystick">
+    <div id="joyBase"></div>
+    <div id="joyKnob"></div>
+    <div id="mobileLabel">MOVE</div>
+  </div>
+
+  <!-- The Reflector example module imports Three.js by the name "three". -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+    import { Reflector } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/objects/Reflector.js';
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x9aaab6);
+    scene.fog = new THREE.Fog(0x9aaab6, 18, 55);
+
+    const rig = new THREE.Group();
+    scene.add(rig);
+
+    const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 100);
+    camera.position.set(0, 1.65, 0);
+    rig.add(camera);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.xr.enabled = true;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.HemisphereLight(0xe5f0f8, 0x53616b, 2.0));
+    const sun = new THREE.DirectionalLight(0xffffff, 2.0);
+    sun.position.set(-5, 10, 4);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.left = -14; sun.shadow.camera.right = 14;
+    sun.shadow.camera.top = 14; sun.shadow.camera.bottom = -14;
+    scene.add(sun);
+
+    // Large square baseplate with a muted blue-grey tiled floor, inspired by the reference.
+    const base = new THREE.Mesh(
+      new THREE.BoxGeometry(22, 0.35, 22),
+      new THREE.MeshStandardMaterial({ color: 0x28343d, roughness: 0.95 })
+    );
+    base.position.y = -0.22;
+    base.receiveShadow = true;
+    scene.add(base);
+
+    const tileCanvas = document.createElement('canvas');
+    tileCanvas.width = tileCanvas.height = 512;
+    const ctx = tileCanvas.getContext('2d');
+    ctx.fillStyle = '#718493';
+    ctx.fillRect(0, 0, 512, 512);
+    const tile = 128;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        const shade = 105 + ((x * 17 + y * 11) % 25);
+        ctx.fillStyle = `rgb(${shade}, ${shade + 17}, ${shade + 28})`;
+        ctx.fillRect(x * tile + 2, y * tile + 2, tile - 4, tile - 4);
+      }
+    }
+    ctx.strokeStyle = 'rgba(32,45,55,.55)';
+    ctx.lineWidth = 5;
+    for (let i = 0; i <= 4; i++) {
+      ctx.beginPath(); ctx.moveTo(i * tile, 0); ctx.lineTo(i * tile, 512); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, i * tile); ctx.lineTo(512, i * tile); ctx.stroke();
+    }
+    const floorTexture = new THREE.CanvasTexture(tileCanvas);
+    floorTexture.colorSpace = THREE.SRGBColorSpace;
+    floorTexture.wrapS = floorTexture.wrapT = THREE.RepeatWrapping;
+    floorTexture.repeat.set(5, 5);
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(22, 22),
+      new THREE.MeshStandardMaterial({ map: floorTexture, roughness: 1 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.y = -0.035;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    // Simple perimeter markers make the square baseplate readable in VR.
+    const edgeMat = new THREE.MeshStandardMaterial({ color: 0x536774, roughness: 0.9 });
+    for (const [x, z, sx, sz] of [
+      [0, -11, 22, .08], [0, 11, 22, .08], [-11, 0, .08, 22], [11, 0, .08, 22]
+    ]) {
+      const edge = new THREE.Mesh(new THREE.BoxGeometry(sx, .06, sz), edgeMat);
+      edge.position.set(x, .02, z);
+      scene.add(edge);
+    }
+
+    // ---- Monkey avatar ------------------------------------------------
+    // The head follows the headset exactly, the body follows the head (yaw is
+    // smoothed), arms reach from the shoulders to the controllers and the legs
+    // hang down to the floor. The head is hidden from your own view but shows
+    // up in the mirror (see the mirror section below).
+    const avatar = new THREE.Group();
+    rig.add(avatar);
+
+    const furMat = new THREE.MeshStandardMaterial({ color: 0x7b4b2b, roughness: 1 });
+    const darkFurMat = new THREE.MeshStandardMaterial({ color: 0x4a2c18, roughness: 1 });
+    const bellyMat = new THREE.MeshStandardMaterial({ color: 0xb98a61, roughness: 1 });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xd2a679, roughness: .95 });
+    const muzzleMat = new THREE.MeshStandardMaterial({ color: 0xc08f64, roughness: .95 });
+    const faceMat = new THREE.MeshStandardMaterial({ color: 0x30231d, roughness: 1 });
+    const eyeMat = new THREE.MeshStandardMaterial({ color: 0xf4f1df, roughness: .5 });
+    const pupilMat = new THREE.MeshStandardMaterial({ color: 0x171717, roughness: .4 });
+
+    const bodyGroup = new THREE.Group();   // torso, shoulders, tail
+    avatar.add(bodyGroup);
+    const headGroup = new THREE.Group();   // follows the headset pose
+    avatar.add(headGroup);
+
+    function addMesh(parent, geometry, material, x, y, z, sx = 1, sy = 1, sz = 1) {
+      const m = new THREE.Mesh(geometry, material);
+      m.position.set(x, y, z);
+      m.scale.set(sx, sy, sz);
+      parent.add(m);
+      return m;
+    }
+
+    // Body (the body group's origin is on the floor under the head; +Z is behind the monkey)
+    addMesh(bodyGroup, new THREE.SphereGeometry(.34, 18, 14), furMat, 0, 1.0, .2, .85, 1.15, .65);
+    addMesh(bodyGroup, new THREE.SphereGeometry(.25, 16, 12), bellyMat, 0, .98, -.02, .82, 1.05, .4);
+
+    // Head (the eyes sit where the VR camera is)
+    addMesh(headGroup, new THREE.SphereGeometry(.24, 20, 16), furMat, 0, 0, 0, 1, .96, .96);
+    addMesh(headGroup, new THREE.SphereGeometry(.17, 18, 14), skinMat, 0, -.015, -.15, 1, 1, .55);   // face patch
+    addMesh(headGroup, new THREE.SphereGeometry(.1, 16, 12), muzzleMat, 0, -.075, -.215, 1.2, .8, .7); // muzzle
+    addMesh(headGroup, new THREE.BoxGeometry(.09, .008, .01), faceMat, 0, -.105, -.282);               // mouth
+    for (const side of [-1, 1]) {
+      addMesh(headGroup, new THREE.SphereGeometry(.012, 8, 6), faceMat, side * .025, -.055, -.277);    // nostril
+      addMesh(headGroup, new THREE.SphereGeometry(.085, 14, 12), furMat, side * .235, 0, .005);         // ear
+      addMesh(headGroup, new THREE.SphereGeometry(.055, 12, 10), skinMat, side * .265, 0, -.012, .45, 1, 1); // inner ear
+      addMesh(headGroup, new THREE.SphereGeometry(.04, 12, 10), eyeMat, side * .075, .035, -.205);      // eye
+      addMesh(headGroup, new THREE.SphereGeometry(.02, 10, 8), pupilMat, side * .075, .035, -.238);     // pupil
+      addMesh(headGroup, new THREE.BoxGeometry(.1, .022, .035), darkFurMat, side * .075, .09, -.2);     // brow
+    }
+
+    // Tail: a chain of spheres that sways a little
+    const tail = [];
+    for (let i = 0; i < 10; i++) {
+      const t = (i + 1) / 10;
+      tail.push(addMesh(bodyGroup, new THREE.SphereGeometry(.07 - .035 * t, 10, 8), furMat, 0, .75, .38));
+    }
+
+    // Limbs live in rig space and are stretched between two points every frame.
+    function makePaw(side) {
+      const paw = new THREE.Group();
+      const inner = new THREE.Group();          // palm sits slightly behind the controller origin
+      inner.position.set(0, -.015, .05);
+      paw.add(inner);
+      addMesh(inner, new THREE.SphereGeometry(.1, 16, 12), furMat, 0, 0, 0, 1.05, .75, 1.25);
+      for (const x of [-.06, -.02, .02, .06]) {
+        addMesh(inner, new THREE.SphereGeometry(.036, 10, 8), furMat, x, -.015, -.115);
+      }
+      addMesh(inner, new THREE.SphereGeometry(.05, 10, 8), furMat, side * -.085, -.01, -.04);   // thumb
+      return paw;
+    }
+
+    const limbs = [];
+    for (const side of [-1, 1]) {
+      const shoulder = addMesh(bodyGroup, new THREE.SphereGeometry(.15, 14, 12), furMat, side * .3, 1.25, .2);
+      const arm = new THREE.Mesh(new THREE.CylinderGeometry(.1, .13, 1, 12), furMat);
+      const paw = makePaw(side);
+      avatar.add(arm, paw);
+      limbs.push({
+        side, arm, paw,
+        shoulderLocal: shoulder.position.clone()
+      });
+    }
+    avatar.traverse(o => { if (o.isMesh) o.castShadow = true; });
+
+    const UP = new THREE.Vector3(0, 1, 0);
+    const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3(), _d = new THREE.Vector3();
+    const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    let bodyYaw = null;
+
+    function stretchLimb(mesh, from, to) {
+      _d.subVectors(to, from);
+      const length = Math.max(.05, _d.length());
+      mesh.position.addVectors(from, to).multiplyScalar(.5);
+      if (_d.lengthSq() > 1e-8) mesh.quaternion.setFromUnitVectors(UP, _d.normalize());
+      mesh.scale.y = length;
+    }
+
+    // Controller index is not guaranteed to be left/right, so match by handedness.
+    function controllerForSide(side) {
+      const wanted = side < 0 ? 'left' : 'right';
+      return controllerData.find(d => d.handedness === wanted) || controllerData[side < 0 ? 0 : 1];
+    }
+
+    function updateAvatar(dt, time) {
+      const inVR = renderer.xr.isPresenting;
+
+      // Head: eyes (0, .035, -.205 in head space) line up with the camera.
+      headGroup.quaternion.copy(camera.quaternion);
+      headGroup.position.copy(camera.position).add(_a.set(0, -.04, .2).applyQuaternion(camera.quaternion));
+      headGroup.visible = false;   // hidden for your own eyes; the mirror turns it back on
+
+      // Body: sits under the head and turns toward where you look, with a little lag.
+      _euler.setFromQuaternion(camera.quaternion, 'YXZ');
+      if (bodyYaw === null) bodyYaw = _euler.y;
+      bodyYaw += Math.atan2(Math.sin(_euler.y - bodyYaw), Math.cos(_euler.y - bodyYaw)) * Math.min(1, dt * 6);
+      bodyGroup.position.set(camera.position.x, camera.position.y - 1.65, camera.position.z);
+      bodyGroup.rotation.y = bodyYaw;
+      bodyGroup.updateMatrix();
+
+      for (let i = 0; i < tail.length; i++) {
+        const t = (i + 1) / tail.length;
+        tail[i].position.set(Math.sin(time * 2.2 + t * 2.5) * .08 * t, .75 - .25 * t + .75 * t * t, .38 + .45 * t);
+      }
+
+      const S = rig.scale.y;
+      const floorLocal = -rig.position.y / S;             // world floor height, in rig space
+
+      for (const limb of limbs) {
+        // Arm: shoulder -> controller
+        _b.copy(limb.shoulderLocal).applyMatrix4(bodyGroup.matrix);
+        const data = controllerForSide(limb.side);
+        if (inVR && data && data.controller.visible) {
+          _c.copy(data.controller.position);
+          limb.paw.quaternion.copy(data.controller.quaternion);
+        } else {
+          _c.set(limb.side * .48, .72, -.35).applyMatrix4(bodyGroup.matrix);
+          limb.paw.quaternion.copy(bodyGroup.quaternion);
+        }
+        // A grabbing paw is drawn flat on the floor; paws never sink into it.
+        if (data && data.planted) _c.y = floorLocal + .08;
+        else if (_c.y < floorLocal + .08 &&
+            Math.abs(_c.x * S + rig.position.x) <= 11 && Math.abs(_c.z * S + rig.position.z) <= 11) {
+          _c.y = floorLocal + .08;
+        }
+        limb.paw.position.copy(_c);
+        stretchLimb(limb.arm, _b, _c);
+      }
+    }
+
+    // Large upright mirror near the far side of the baseplate.
+    const mirror = new Reflector(
+      new THREE.PlaneGeometry(4.2, 5.2),
+      {
+        color: 0x9aaab6,
+        textureWidth: Math.min(2048, Math.floor(innerWidth * devicePixelRatio)),
+        textureHeight: Math.min(2048, Math.floor(innerHeight * devicePixelRatio)),
+        clipBias: 0.003
+      }
+    );
+    mirror.position.set(0, 2.65, -7.5);
+    scene.add(mirror);
+
+    // The monkey's head is hidden from your own camera but visible in the mirror.
+    const mirrorBeforeRender = mirror.onBeforeRender;
+    mirror.onBeforeRender = function (...args) {
+      headGroup.visible = true;
+      mirrorBeforeRender.apply(this, args);
+      headGroup.visible = false;
+    };
+
+    // Simple dark frame around the mirror.
+    const mirrorFrameMat = new THREE.MeshStandardMaterial({
+      color: 0x202a31, metalness: 0.55, roughness: 0.35
+    });
+    const mirrorFrameParts = [
+      { x: 0, y: 5.32, z: -7.53, w: 4.45, h: .16, d: .16 },
+      { x: 0, y: -.02, z: -7.53, w: 4.45, h: .16, d: .16 },
+      { x: -2.15, y: 2.65, z: -7.53, w: .16, h: 5.4, d: .16 },
+      { x: 2.15, y: 2.65, z: -7.53, w: .16, h: 5.4, d: .16 }
+    ];
+    for (const part of mirrorFrameParts) {
+      const framePiece = new THREE.Mesh(
+        new THREE.BoxGeometry(part.w, part.h, part.d),
+        mirrorFrameMat
+      );
+      framePiece.position.set(part.x, part.y, part.z);
+      framePiece.castShadow = true;
+      scene.add(framePiece);
+    }
+
+    // A hand "touches" the floor when its centre is within HAND_R of it.
+    const HAND_R = 0.25;   // generous reach: a hand within 25 cm of the floor grabs it
+    const controllerData = [];
+    for (let i = 0; i < 2; i++) {
+      const controller = renderer.xr.getController(i);
+      rig.add(controller);
+      const data = {
+        controller, handedness: null,
+        previous: new THREE.Vector3(), ready: false,
+        planted: null   // world X/Z where this hand is stuck to the floor
+      };
+      controller.addEventListener('connected', e => {
+        data.handedness = e.data.handedness; data.ready = false; data.planted = null;
+      });
+      controller.addEventListener('disconnected', () => {
+        data.handedness = null; data.ready = false; data.planted = null;
+      });
+      controllerData.push(data);
+    }
+
+    const velocity = new THREE.Vector3();
+    const clock = new THREE.Clock();
+    const temp = new THREE.Vector3();
+    const forward = new THREE.Vector3();
+    const keys = {};
+    let desktopGrounded = true;
+
+    // Touch joystick: normalized X/Y values from -1 to 1.
+    const joystick = { x: 0, y: 0, pointerId: null };
+    const joyBase = document.getElementById('joyBase');
+    const joyKnob = document.getElementById('joyKnob');
+    const mobileControls = document.getElementById('mobileControls');
+    const joyRadius = 48;
+
+    function updateJoystick(event) {
+      const rect = mobileControls.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      let dx = event.clientX - cx;
+      let dy = event.clientY - cy;
+      const distance = Math.hypot(dx, dy);
+      if (distance > joyRadius) {
+        dx = dx / distance * joyRadius;
+        dy = dy / distance * joyRadius;
+      }
+      joystick.x = dx / joyRadius;
+      joystick.y = dy / joyRadius;
+      joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+    }
+
+    mobileControls.addEventListener('pointerdown', event => {
+      event.preventDefault();
+      if (joystick.pointerId !== null) return;
+      joystick.pointerId = event.pointerId;
+      mobileControls.setPointerCapture(event.pointerId);
+      updateJoystick(event);
+    });
+    mobileControls.addEventListener('pointermove', event => {
+      if (event.pointerId === joystick.pointerId) {
+        event.preventDefault();
+        updateJoystick(event);
+      }
+    });
+    function releaseJoystick(event) {
+      if (event.pointerId !== joystick.pointerId) return;
+      joystick.pointerId = null;
+      joystick.x = 0;
+      joystick.y = 0;
+      joyKnob.style.transform = 'translate(0px, 0px)';
+    }
+    mobileControls.addEventListener('pointerup', releaseJoystick);
+    mobileControls.addEventListener('pointercancel', releaseJoystick);
+    mobileControls.addEventListener('lostpointercapture', () => {
+      joystick.pointerId = null;
+      joystick.x = 0;
+      joystick.y = 0;
+      joyKnob.style.transform = 'translate(0px, 0px)';
+    });
+
+    addEventListener('keydown', e => { keys[e.code] = true; });
+    addEventListener('keyup', e => { keys[e.code] = false; });
+
+    // Gorilla-style locomotion: a hand that touches the floor sticks to it, so
+    // moving the hand moves YOU the opposite way. When you let go you keep the
+    // speed you had over the last few frames.
+    const PLAYER_SCALE = 0.75;   // VR player size (1 = normal, smaller = you are smaller)
+    const SINK = 0.9;        // metres the VR player is sunk toward the floor (0 = normal height)
+    const MIN_HEAD = 0.45;   // ...but the head never goes lower than this above the floor
+    let floorBase = 0;       // 0 with a floor-level space, 1.65 without
+    let sinkPending = false;
+    let groundY = 0;   // rig height when standing on the floor (1.65 if the headset has no floor-level space)
+    const contactHistory = [];
+    const before = new THREE.Vector3();
+    const netVelocity = new THREE.Vector3();
+
+    function resetLocomotion() {
+      velocity.set(0, 0, 0);
+      contactHistory.length = 0;
+      for (const data of controllerData) { data.ready = false; data.planted = null; }
+    }
+
+    function updateLocomotion(dt) {
+      dt = Math.max(dt, 1e-4);
+      const inVR = renderer.xr.isPresenting;
+      before.copy(rig.position);
+
+      const onBase = Math.abs(rig.position.x) <= 10.9 && Math.abs(rig.position.z) <= 10.9;
+      const grounded = onBase && rig.position.y <= groundY + 0.0005;
+
+      if (!inVR) {
+        const speed = 5.2;
+        camera.getWorldDirection(forward);
+        forward.y = 0; forward.normalize();
+        const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize().negate();
+        const wish = new THREE.Vector3();
+        if (keys.KeyW) wish.add(forward);
+        if (keys.KeyS) wish.sub(forward);
+        if (keys.KeyD) wish.add(right);
+        if (keys.KeyA) wish.sub(right);
+
+        // Mobile joystick works in desktop/mobile view as well as on touch devices.
+        if (Math.abs(joystick.x) > 0.06 || Math.abs(joystick.y) > 0.06) {
+          wish.addScaledVector(right, joystick.x);
+          wish.addScaledVector(forward, -joystick.y);
+        }
+        if (wish.lengthSq()) velocity.add(wish.normalize().multiplyScalar(speed * dt * 5));
+        if (keys.Space && desktopGrounded) { velocity.y = 4.5; desktopGrounded = false; }
+      }
+
+      // Work out how far to sink the player once the headset height is known.
+      if (inVR && sinkPending && camera.position.y > 0.3) {
+        const headHeight = camera.position.y * rig.scale.y + floorBase;
+        groundY = floorBase - Math.min(SINK, Math.max(0, headHeight - MIN_HEAD));
+        sinkPending = false;
+      }
+
+      // VR has no gravity (like Gorilla Tag's flat arena: you stay at one height
+      // and move only by pushing off the floor with your hands). Desktop keeps
+      // gravity so jumping still works.
+      if (inVR) velocity.y = 0;
+      else if (!grounded) velocity.y -= 9.8 * dt;
+      else velocity.y = Math.max(0, velocity.y);
+
+      rig.position.addScaledVector(velocity, dt);
+      if (inVR) rig.position.y = groundY;
+
+      // ---- Hands on the floor (VR) ----
+      let touching = false;
+      if (inVR) {
+        let count = 0, targetX = 0, targetZ = 0;
+        for (const data of controllerData) {
+          const p = data.controller.position;          // rig space; the rig is never rotated
+          if (!data.controller.visible) { data.ready = false; data.planted = null; continue; }
+          if (!data.ready) { data.previous.copy(p); data.ready = true; data.planted = null; continue; }
+          const jump = p.distanceTo(data.previous);
+          data.previous.copy(p);
+          if (jump > 0.6) { data.planted = null; continue; }   // tracking glitch, ignore
+
+          const S = rig.scale.y;
+          const worldX = p.x * S + rig.position.x;
+          const worldZ = p.z * S + rig.position.z;
+          const worldY = p.y * S + rig.position.y;
+          const overFloor = Math.abs(worldX) <= 11 && Math.abs(worldZ) <= 11;
+          const limit = data.planted ? HAND_R + 0.03 : HAND_R;   // small hysteresis
+
+          if (overFloor && worldY < limit) {
+            if (!data.planted) data.planted = new THREE.Vector3(worldX, 0, worldZ);
+            // Put the rig where this hand stays exactly on its planted spot.
+            targetX += data.planted.x - p.x * S;
+            targetZ += data.planted.z - p.z * S;
+            count++;
+          } else {
+            data.planted = null;
+          }
+        }
+        if (count) {
+          rig.position.x = targetX / count;
+          rig.position.z = targetZ / count;
+          touching = true;
+        }
+      }
+
+      // Solid mirror collision.
+      const playerHeight = camera.position.y * rig.scale.y + rig.position.y;
+      const overlapsMirror =
+        Math.abs(rig.position.x) < 2.45 &&
+        playerHeight > 0.05 && playerHeight < 5.35;
+      if (overlapsMirror && rig.position.z < -7.02) {
+        rig.position.z = -7.02;
+        if (velocity.z < 0) velocity.z = 0;
+      }
+
+      // The baseplate spans -11..+11. Past its edge there is no floor, so you fall.
+      const safelyOnBaseplate =
+        Math.abs(rig.position.x) <= 10.9 &&
+        Math.abs(rig.position.z) <= 10.9;
+
+      if (inVR) {
+        // No falling in VR: the platform edge is a soft wall instead.
+        const limit = 10.9;
+        if (Math.abs(rig.position.x) > limit) { rig.position.x = Math.sign(rig.position.x) * limit; velocity.x = 0; }
+        if (Math.abs(rig.position.z) > limit) { rig.position.z = Math.sign(rig.position.z) * limit; velocity.z = 0; }
+        rig.position.y = groundY;
+      } else if (safelyOnBaseplate && rig.position.y <= groundY) {
+        rig.position.y = groundY;
+        if (velocity.y < 0) velocity.y = 0;
+        desktopGrounded = true;
+      } else {
+        desktopGrounded = false;
+      }
+
+      // Respawn after falling far below the map.
+      if (rig.position.y < -30) {
+        rig.position.set(0, groundY, 3.2);
+        resetLocomotion();
+        return;
+      }
+
+      if (touching) {
+        // While hands drive the body, velocity = recent net motion (smoothed).
+        // When the hands let go, that is the speed you launch with.
+        netVelocity.subVectors(rig.position, before).divideScalar(dt);
+        contactHistory.push(netVelocity.clone());
+        if (contactHistory.length > 5) contactHistory.shift();
+        let vx = 0, vz = 0;
+        for (const v of contactHistory) { vx += v.x; vz += v.z; }
+        velocity.x = vx / contactHistory.length;   // hands only drive horizontal speed;
+        velocity.z = vz / contactHistory.length;   // vertical motion is gravity alone
+      } else {
+        contactHistory.length = 0;
+        // VR: no coasting. Without a hand on the floor you stop almost at once
+        // (a ~0.1 s glide keeps a released push from feeling dead).
+        const f = inVR && grounded ? Math.exp(-dt / 0.1)
+                : inVR ? 0.998 ** (dt * 60)
+                : 0.985 ** (dt * 60);
+        velocity.x *= f; velocity.z *= f;
+        if (inVR && grounded && Math.abs(velocity.x) + Math.abs(velocity.z) < 0.2) { velocity.x = 0; velocity.z = 0; }
+      }
+
+      const maxSpeed = inVR ? 9 : 7;
+      const horizontal = Math.hypot(velocity.x, velocity.z);
+      if (horizontal > maxSpeed) { velocity.x *= maxSpeed / horizontal; velocity.z *= maxSpeed / horizontal; }
+    }
+
+    renderer.setAnimationLoop(() => {
+      const dt = Math.min(clock.getDelta(), 0.035);
+      // Pull this frame's headset pose into `camera` now (render would do it
+      // later), so the monkey head doesn't lag a frame behind.
+      if (renderer.xr.isPresenting) renderer.xr.updateCamera(camera);
+      updateLocomotion(dt);
+      updateAvatar(dt, clock.elapsedTime);
+      renderer.render(scene, camera);
+    });
+
+    const vrButton = document.getElementById('vrButton');
+    async function checkVRSupport() {
+      if (!navigator.xr) {
+        vrButton.textContent = 'VR unavailable';
+        vrButton.title = 'Use a WebXR-compatible headset browser over HTTPS.';
+        return;
+      }
+      try {
+        const supported = await navigator.xr.isSessionSupported('immersive-vr');
+        if (!supported) {
+          vrButton.textContent = 'VR not supported';
+          vrButton.title = 'This browser/device does not report immersive VR support.';
+        }
+      } catch (error) {
+        console.warn('WebXR support check failed:', error);
+      }
+    }
+    checkVRSupport();
+
+    vrButton.addEventListener('click', async () => {
+      if (!navigator.xr) {
+        alert('WebXR needs a compatible VR browser and an HTTPS page (or localhost).');
+        return;
+      }
+      try {
+        const current = renderer.xr.getSession();
+        if (current) { await current.end(); return; }   // button doubles as "Exit VR"
+        const session = await navigator.xr.requestSession('immersive-vr', {
+          optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+        });
+        // Floor-level space: controller Y is height above the real floor.
+        renderer.xr.setReferenceSpaceType('local-floor');
+        await renderer.xr.setSession(session);
+        const hasFloor = !session.enabledFeatures || session.enabledFeatures.includes('local-floor');
+        rig.scale.setScalar(PLAYER_SCALE);
+        floorBase = hasFloor ? 0 : 1.65 * PLAYER_SCALE;
+        groundY = floorBase;      // refined once the headset height is known
+        sinkPending = true;
+        rig.position.y = groundY;
+        resetLocomotion();
+        vrButton.textContent = 'Exit VR';
+        session.addEventListener('end', () => {
+          rig.scale.setScalar(1);
+          groundY = 0; floorBase = 0; sinkPending = false;
+          rig.position.y = 0;
+          resetLocomotion();
+          camera.position.set(0, 1.65, 0);
+          camera.quaternion.identity();
+          vrButton.textContent = 'Enter VR';
+        });
+      } catch (err) {
+        console.error('Could not start WebXR session:', err);
+        alert('VR could not start. Open this page in your headset browser, allow VR access, and check that the headset supports WebXR.');
+      }
+    });
+
+    // Microphone capture with a live input meter. Audio is not transmitted
+    // anywhere; this verifies that browser permission and mic input work.
+    const micButton = document.getElementById('micButton');
+    const micStatus = document.getElementById('micStatus');
+    let micStream = null;
+    let micContext = null;
+    let micAnalyser = null;
+    let micFrame = 0;
+
+    function stopMic() {
+      if (micFrame) cancelAnimationFrame(micFrame);
+      micFrame = 0;
+      if (micStream) micStream.getTracks().forEach(track => track.stop());
+      if (micContext && micContext.state !== 'closed') micContext.close();
+      micStream = null;
+      micContext = null;
+      micAnalyser = null;
+      micButton.textContent = 'Enable mic';
+      micStatus.textContent = 'Microphone off';
+    }
+
+    micButton.addEventListener('click', async () => {
+      if (micStream) { stopMic(); return; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        micStatus.textContent = 'Mic requires HTTPS and browser permission.';
+        return;
+      }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true },
+          video: false
+        });
+        micContext = new (window.AudioContext || window.webkitAudioContext)();
+        const source = micContext.createMediaStreamSource(micStream);
+        micAnalyser = micContext.createAnalyser();
+        micAnalyser.fftSize = 256;
+        source.connect(micAnalyser);
+        const samples = new Uint8Array(micAnalyser.fftSize);
+        micButton.textContent = 'Mute mic';
+        const meter = () => {
+          if (!micAnalyser) return;
+          micAnalyser.getByteTimeDomainData(samples);
+          let sum = 0;
+          for (const sample of samples) {
+            const value = (sample - 128) / 128;
+            sum += value * value;
+          }
+          const level = Math.sqrt(sum / samples.length);
+          micStatus.textContent = `Microphone on · input ${Math.round(level * 100)}%`;
+          micFrame = requestAnimationFrame(meter);
+        };
+        meter();
+      } catch (err) {
+        console.error('Microphone access failed:', err);
+        micStatus.textContent = err.name === 'NotAllowedError'
+          ? 'Microphone permission denied. Allow mic access in browser settings.'
+          : 'Could not start microphone. Check HTTPS and device settings.';
+        micButton.textContent = 'Try mic again';
+      }
+    });
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>
